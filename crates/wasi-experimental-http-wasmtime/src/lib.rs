@@ -133,7 +133,11 @@ impl HostCalls {
     ) -> Result<(), HttpError> {
         let mut st = st.write()?;
 
-        let mut body = &mut st.responses.get_mut(&handle).unwrap().body;
+        let body = &mut st
+            .responses
+            .get_mut(&handle)
+            .ok_or(HttpError::InvalidHandle(handle))?
+            .body;
         let mut context = store.as_context_mut();
 
         // Write at most either the remaining of the response body, or the entire
@@ -344,7 +348,7 @@ impl HttpState {
         Ok(HttpState { state })
     }
 
-    pub fn add_to_linker<T>(
+    pub fn add_to_linker<T: 'static>(
         &self,
         linker: &mut Linker<T>,
         get_cx: impl Fn(&T) -> HttpCtx + Send + Sync + 'static,
@@ -571,7 +575,7 @@ fn request(
 /// Get the exported memory block called `memory`.
 /// This will return an `HttpError::MemoryNotFound` if the module does
 /// not export a memory block.
-fn memory_get<T>(caller: &mut Caller<'_, T>) -> Result<Memory, HttpError> {
+fn memory_get<T: 'static>(caller: &mut Caller<'_, T>) -> Result<Memory, HttpError> {
     if let Some(Extern::Memory(mem)) = caller.get_export(MEMORY) {
         Ok(mem)
     } else {
@@ -655,7 +659,9 @@ fn string_to_header_map(s: &str) -> Result<HeaderMap, Error> {
             "Invalid serialized header: [{}]",
             entry
         ))?;
-        let v = parts.next().unwrap();
+        let v = parts
+            .next()
+            .ok_or_else(|| anyhow::format_err!("Header without a value: [{}]", entry))?;
         headers.insert(HeaderName::from_str(k)?, HeaderValue::from_str(v)?);
     }
     Ok(headers)
@@ -761,4 +767,102 @@ fn test_url_parsing() {
     let allowed_domains = vec![ALLOW_ALL_HOSTS.to_string()];
 
     is_allowed("not even a url", Some(allowed_domains.as_ref())).unwrap();
+}
+
+/// Runs a guest that sends one request with `headers` to a server on this machine and reads the
+/// response, then reads one that is not there. Answers with the request as the server got it, and
+/// what the guest was given: the status, the results of `req` and of the two reads, the body.
+#[cfg(test)]
+fn a_request_of_a_guest(headers: &str) -> (String, [u32; 4], String) {
+    use std::io::{Read, Write};
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/path", server.local_addr().unwrap());
+    let served = std::thread::spawn(move || {
+        let (mut client, _) = server.accept().unwrap();
+        let (mut request, mut bytes) = (String::new(), [0; 1024]);
+        while !request.ends_with("sent") {
+            let len = client.read(&mut bytes).unwrap();
+            if len == 0 {
+                break;
+            }
+            request.push_str(std::str::from_utf8(&bytes[..len]).unwrap());
+        }
+        client
+            .write_all(b"HTTP/1.1 201 Created\r\nContent-Length: 4\r\n\r\nback")
+            .unwrap();
+        request
+    });
+    let guest = format!(
+        r#"(module
+            (import "wasi_experimental_http" "req" (func $req
+                (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)))
+            (import "wasi_experimental_http" "body_read" (func $read
+                (param i32 i32 i32 i32) (result i32)))
+            (memory (export "memory") 1)
+            (data (i32.const 1000) "{url}")
+            (data (i32.const 2000) "POST")
+            (data (i32.const 3000) "{headers}")
+            (data (i32.const 4000) "sent")
+            (func (export "run")
+                (i32.store (i32.const 4) (call $req
+                    (i32.const 1000) (i32.const {url_len})
+                    (i32.const 2000) (i32.const 4)
+                    (i32.const 3000) (i32.const {headers_len})
+                    (i32.const 4000) (i32.const 4)
+                    (i32.const 0) (i32.const 100)))
+                (i32.store (i32.const 8) (call $read
+                    (i32.load (i32.const 100))
+                    (i32.const 200) (i32.const 64) (i32.const 104)))
+                (i32.store (i32.const 12) (call $read
+                    (i32.const 77)
+                    (i32.const 300) (i32.const 64) (i32.const 108)))))"#,
+        url_len = url.len(),
+        headers_len = headers.len(),
+        headers = headers.replace('\n', "\\n"),
+    );
+    let engine = Engine::default();
+    let mut linker = Linker::new(&engine);
+    let context = |_: &()| HttpCtx {
+        allowed_hosts: Some(vec![ALLOW_ALL_HOSTS.to_string()]),
+        max_concurrent_requests: Some(1),
+    };
+    HttpState::new()
+        .unwrap()
+        .add_to_linker(&mut linker, context)
+        .unwrap();
+    let mut store = Store::new(&engine, ());
+    let module = Module::new(&engine, guest).unwrap();
+    let instance = linker.instantiate(&mut store, &module).unwrap();
+    let run = instance
+        .get_typed_func::<(), ()>(&mut store, "run")
+        .unwrap();
+    run.call(&mut store, ()).unwrap();
+    let memory = instance.get_memory(&mut store, MEMORY).unwrap();
+    let memory = memory.data(&store);
+    let number = |at: usize| u32::from_le_bytes(memory[at..at + 4].try_into().unwrap());
+    // The status has 16 bits.
+    let results = [number(0) & 0xffff, number(4), number(8), number(12)];
+    let body = String::from_utf8(memory[200..200 + number(104) as usize].to_vec()).unwrap();
+    if results[1] != 0 {
+        // Nothing was sent, so the server still waits.
+        return (String::new(), results, body);
+    }
+    (served.join().unwrap(), results, body)
+}
+
+#[test]
+fn a_guest_sends_a_request_and_reads_the_response() {
+    let (request, results, body) = a_request_of_a_guest("x-one:1\nx-two:2\n");
+    assert!(request.starts_with("POST /path HTTP/1.1\r\n"), "{request}");
+    assert!(request.contains("x-one: 1\r\n"), "{request}");
+    assert!(request.contains("x-two: 2\r\n"), "{request}");
+    assert_eq!(body, "back");
+    let no_such_response = HttpError::InvalidHandle(77).into();
+    assert_eq!(results, [201, 0, 0, no_such_response]);
+}
+
+#[test]
+fn a_header_without_a_value_is_an_error_for_the_guest() {
+    let (_, results, _) = a_request_of_a_guest("x-one");
+    assert_eq!(results[1], u32::from(HttpError::InvalidEncoding));
 }
